@@ -272,14 +272,14 @@ func_abi_info = GlobFuncAbiInfo.get(am, func)
 
 `taihe.utils.outputs` 提供了源码写入的实用能力，用于灵活组合目标语言的输出。
 
-- `BaseWriter` 以代码行为单位，写入到文本缓冲区
+- `BaseWriter` 以代码行为单位写入传入的文本流；`FileWriter` 为它配置内存缓冲区
   - `writelns()`：写入多个单行文本；注意，要保证每个字符串为单行
   - `with writer.indented(): ...`：写入带缩进的文本块
   - `writer.write_block()`：低性能的版本，写入可能由多行组成的文本
 - `FileWriter` 继承自 `BaseWriter`；以文件为目标，支持写入文件头
   - `write_prologue()`：可重载此方法，在刚写入文件时注入内容
-  - `save_as()`：保存到某个文件
-  - `with ...:`：退出代码块时，若无异常则自动保存
+  - 构造时传入 `OutputManager`、相对路径和文件分组；文件由管理器打开并登记，没有 `save_as()` 接口。
+  - `with ...:`：退出代码块时写出缓冲内容，包括因异常退出的情况；返回 `False`，不吞掉异常。此上下文不提供事务或回滚保证。
 
 一般情况下，语言后端需要派生 FileWriter 子类，来完成不同目标语言的支持。
 
@@ -300,7 +300,7 @@ func_abi_info = GlobFuncAbiInfo.get(am, func)
 语义检查和语言后端一般不直接使用 `DiagBase`，而是使用派生出的类：
 
 - `DiagWarn`：描述了警告信息。有警告的编译依然可以继续。
-- `DiagError`：描述了错误。出现错误时，语义检查会继续运行，但不会生成代码。另外，它也继承了 `Exception` 类，可以被抛出，可以和 `DiagnosticsManager.capture_error()` 或 `for_each()` 联合使用。
+- `DiagError`：描述了错误。它也继承了 `Exception` 类，可以被抛出；`DiagnosticsManager.for_each()` 捕获逐元素处理中的 `DiagError` 并记录诊断，便于继续收集可恢复错误。管理器没有 `capture_error()` 接口；未被捕获的异常不会自动恢复。
 - `DiagFatalError`：描述了致命错误。出现致命错误时，应当立即停止语义检查和编译。
 - `DiagNote`：表示一条提示，可以用于显示建议。
 
