@@ -50,4 +50,4 @@
 | Diagnostics | `compiler/taihe/utils/diagnostics.py`, `compiler/taihe/utils/exceptions.py` |
 | Outputs / Writers | `compiler/taihe/utils/outputs.py` |
 | Sources | `compiler/taihe/utils/sources.py` |
-| 详细设计 | `docs/internal/compiler/CompilerUtils.md` |
+| 详细设计 | `docs/internal/compiler/Compiler.md` |

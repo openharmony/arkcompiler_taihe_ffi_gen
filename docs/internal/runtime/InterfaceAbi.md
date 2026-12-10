@@ -4,6 +4,8 @@
 
 Taihe 面向对象系统的设计目标是提供一种完全基于**接口**的编程模型，允许接口的多重继承，菱形继承，静态转换和动态转换，并且支持接口对象的引用计数管理。为了实现这些目标，Taihe 定义了一套应用程序二进制接口（ABI），使得不同编译器生成的代码能够互操作。
 
+本文的布局与调用规则以 `runtime/include/taihe/object.abi.h`、`object.hpp`、`runtime/src/object.cpp` 及 ABI/C++ 生成器为依据。示例中的接口符号采用简化名称；含 `...` 的片段用于说明局部操作，需放入相应的声明或实现上下文。
+
 ## 2. Taihe ABI 设计
 
 ### 2.1 IDL 接口定义示例
@@ -67,7 +69,7 @@ struct IFancyObj_vtable {
   struct IFancyObj_ftable const* ftbl_ptr;  // 指向 IFancyObj 的函数表
   struct IColor_vtable IColor_vtbl;         // IColor 的虚表
   struct IShape_vtable IShape_vtbl;         // IShape 的虚表
-}
+};
 ```
 
 实际生成的 ABI 层代码中，虚表的嵌套结构会被*扁平化展开*，例如上述的 `IFancyObj_vtable` 实际上会被展开为如下结构：
@@ -82,41 +84,43 @@ struct IFancyObj_vtable {
 };
 ```
 
-注意到在 `IFancyObj_vtable` 中，有两个 `IBase_ftable` 的指针。它们实际指向的是同一个 `IBase` 接口的**函数表**，但为了使得一个 `IFancyObj` 对象无论被静态转换成 `IColor` 还是 `IShape` 后都能正确地通过确定的虚表偏移量被转换为 `IBase`，这种重复是必要的。
+注意到在 `IFancyObj_vtable` 中，有两个 `IBase_ftable` 的指针。在生成的 C++ 实现中，同一实现块的这两个指针指向同一个 `IBase` 接口的**函数表**；为了使得一个 `IFancyObj` 对象无论被静态转换成 `IColor` 还是 `IShape` 后都能正确地通过确定的虚表偏移量被转换为 `IBase`，这种重复是必要的。
 
 #### 2.2.3 函数表
 
 每个 Taihe 接口**函数表**结构体中的第一项是一个 64 位的**版本号**，表示对象所实现的该接口的版本。接下来是该接口中在当前版本定义的所有方法的函数指针。
 
+方法按最低支持版本排序。ABI 函数返回 `void`，非 `void` 结果通过末尾的 `abi_ret` 输出。上面的 IDL 没有标记 `@noexcept`，所以还需在结果参数之前传入 `TError **abi_err`；标记 `@noexcept` 时才省略错误参数。
+
 ```c
 struct IBase_ftable {
   uint64_t version;  // 接口版本号
   struct {
-    bool (*getState)(struct IBase self);
-    void (*setState)(struct IBase self, bool s);
+    void (*getState)(struct IBase self, TError **abi_err, bool *abi_ret);
+    void (*setState)(struct IBase self, bool s, TError **abi_err);
   } methods;
 };
 
 struct IColor_ftable {
   uint64_t version;
   struct {
-    TString (*getColor)(struct IColor self);
-    void (*setColor)(struct IColor self, TString c);
+    void (*getColor)(struct IColor self, TError **abi_err, TString *abi_ret);
+    void (*setColor)(struct IColor self, TString c, TError **abi_err);
   } methods;
 };
 
 struct IShape_ftable {
   uint64_t version;
   struct {
-    TString (*getShape)(struct IShape self);
-    void (*setShape)(struct IShape self, TString s);
+    void (*getShape)(struct IShape self, TError **abi_err, TString *abi_ret);
+    void (*setShape)(struct IShape self, TString s, TError **abi_err);
   } methods;
 };
 
 struct IFancyObj_ftable {
   uint64_t version;
   struct {
-    void (*sparkle)(struct IFancyObj self);
+    void (*sparkle)(struct IFancyObj self, TError **abi_err);
   } methods;
 };
 ```
@@ -126,14 +130,15 @@ struct IFancyObj_ftable {
 Taihe 接口对象的**数据块**则由**数据头**和**实际对象内存**两部分构成，其中**数据头**存储了对象的**运行时类型信息**（RTTI）和**引用计数**等元数据。
 
 ```c
+struct DataBlockHead {
+  uint32_t mode;                   // 静态、共享或可提升存储模式
+  struct TypeInfo const *rtti_ptr;  // 指向运行时类型信息
+  TRefCount ref_count;              // 共享存储的持有者引用计数
+};
+
 struct DataBlock {
   struct DataBlockHead head;        // 数据块头
   /* ... */                         // 实际对象内存，包含用户具体实现类里的数据
-};
-
-struct DataBlockHead {
-  struct TypeInfo const *rtti_ptr;  // 指向运行时类型信息
-  TRefCount m_count;                // 引用计数
 };
 ```
 
@@ -145,27 +150,31 @@ struct DataBlockHead {
 typedef void free_func_t(struct DataBlockHead *);
 typedef size_t hash_func_t(struct DataBlockHead *);
 typedef bool same_func_t(struct DataBlockHead *, struct DataBlockHead *);
-typedef void const *qiid_func_t(InterfaceId id);
+typedef void const *qivp_func_t(struct DataBlockHead *, InterfaceId);
+typedef struct DataBlockHead *promote_func_t(struct DataBlockHead *);
 
 struct TypeInfo {
-  free_func_t *free_fptr;
   hash_func_t *hash_fptr;
   same_func_t *same_fptr;
-  qiid_func_t *qiid_fptr;
+  qivp_func_t *qivp_fptr;
+  union {
+    struct { free_func_t *free_fptr; };       // 共享存储
+    struct { promote_func_t *promote_fptr; }; // 可提升存储
+  };
 };
 ```
 
-其中 `qiid_fptr`（Query Interface ID）接受一个**接口 ID** 作为参数，返回该接口对应的虚表指针；如果对象未实现该接口，则返回 `NULL`。该函数在 C++ 层中由每个具体实现类型特化生成（参见[第 3 节](#3-c-层设计和实现)），其内部通过逐一调用各接口的 `qiid_impl` 函数来查询接口 ID 对应的虚表指针。
+其中 `qivp_fptr` 接受数据块指针和一个**接口 ID**，返回该接口对应的虚表指针；如果对象未实现该接口，则返回 `NULL`。该函数在 C++ 层中由对象工厂适配（参见[第 3 节](#3-c-层设计和实现)），经由 `with_typeinfo` 逐一调用各接口的 `qivp_impl<ImplBlock>` 查询接口 ID 对应的虚表指针。
 
 #### 2.2.6 接口 ID
 
 **接口 ID** 是一个全局唯一的标识符，在运行时对 Taihe 接口对象进行动态转换时会根据此标识判断该对象是否实现了特定接口。每个在 Taihe IDL 中声明的接口在编译时都会分配一个唯一的 ID。
 
 ```c
-InterfaceId IBase_iid = ...;
-InterfaceId IColor_iid = ...;
-InterfaceId IShape_iid = ...;
-InterfaceId IFancyObj_iid = ...;
+InterfaceId const IBase_iid = &IBase_iid;
+InterfaceId const IColor_iid = &IColor_iid;
+InterfaceId const IShape_iid = &IShape_iid;
+InterfaceId const IFancyObj_iid = &IFancyObj_iid;
 ```
 
 ### 2.3 方法
@@ -179,11 +188,11 @@ InterfaceId IFancyObj_iid = ...;
 以下是 `IFancyObj` 接口和它的父接口的静态转换函数示例：
 
 ```cpp
-struct IBase_vtable const* static_cast_from_IFancyObj_to_IColor(struct IFancyObj_vtable const* vtbl_ptr) {
+struct IColor_vtable const* static_cast_from_IFancyObj_to_IColor(struct IFancyObj_vtable const* vtbl_ptr) {
   if (vtbl_ptr == NULL) {
     return NULL;
   }
-  return (struct IBase_vtable const*)((void* const*)vtbl_ptr + 1);
+  return (struct IColor_vtable const*)((void* const*)vtbl_ptr + 1);
 }
 
 struct IBase_vtable const* static_cast_from_IFancyObj_to_IBase(struct IFancyObj_vtable const* vtbl_ptr) {
@@ -218,19 +227,19 @@ struct IBase base = {
 以下是代码样例，展示了如何从一个不知道实现了哪些接口的对象的运行时类型信息中动态判断其是否实现了 `IFancyObj` 接口并取得对应的虚表指针：
 
 ```cpp
-struct IFancyObj_vtable const* dynamic_cast_to_IFancyObj(struct TypeInfo const* rtti_ptr) {
-  return (struct IFancyObj_vtable const*)rtti_ptr->qiid_fptr(IFancyObj_iid);
+struct IFancyObj_vtable const* dynamic_cast_to_IFancyObj(struct DataBlockHead* data_ptr) {
+  return (struct IFancyObj_vtable const*)data_ptr->rtti_ptr->qivp_fptr(data_ptr, IFancyObj_iid);
 }
 ```
 
-该函数通过调用 `TypeInfo` 中的 `qiid_fptr` 函数指针，传入目标接口的 ID，直接获取对应的虚表指针。如果对象未实现该接口，`qiid_fptr` 返回 `NULL`。
+该函数通过调用 `TypeInfo` 中的 `qivp_fptr` 函数指针，传入数据块和目标接口的 ID，直接获取对应的虚表指针。如果对象未实现该接口，`qivp_fptr` 返回 `NULL`。生成的查询函数不检查空数据指针，调用者必须保证数据块有效且非空。
 
 如果要将一个对象转换为 `IFancyObj`，就可以这样做：
 
 ```cpp
 struct IBase base = ...;
 struct IFancyObj fancy = {
-  .vtbl_ptr = dynamic_cast_to_IFancyObj(base.data_ptr->rtti_ptr),
+  .vtbl_ptr = dynamic_cast_to_IFancyObj(base.data_ptr),
   .data_ptr = base.data_ptr,
 };
 ```
@@ -240,8 +249,8 @@ struct IFancyObj fancy = {
 函数调用通过虚表中的函数指针实现。调用时，首先获取对象的虚表指针，然后根据接口的函数表指针调用相应的方法。
 
 ```cpp
-void call_IFancyObj_sparkle(struct IFancyObj self) {
-  self->vtbl_ptr->ftbl_ptr_0->methods.sparkle(self);
+void call_IFancyObj_sparkle(struct IFancyObj self, TError **abi_err) {
+  self.vtbl_ptr->ftbl_ptr_0->methods.sparkle(self, abi_err);
 }
 ```
 
@@ -249,33 +258,41 @@ void call_IFancyObj_sparkle(struct IFancyObj self) {
 
 实际调用时，调用者先检查对象所实现的接口版本号，如果不低于方法定义的版本号，则调用对象的实现，否则回退到默认实现。
 
-```cpp
-void default_IFancyObj_newMethod(struct IFancyObj self);
+版本注解需要开启 `-Cenable-default-method`，当前使用整数参数的 `@version` 和 `@since`。下例假定扩展后的函数表已声明 `newMethod`，并定义了其最低版本 `NEW_METHOD_VERSION`；默认实现须另外提供并链接。标记 `@default` 的可选方法还会在版本检查通过后检查函数指针是否为空。详见 `VersionEvolutionStandard.md`。
 
-void call_IFancyObj_newMethod(struct IFancyObj self) {
-  if (self->vtbl_ptr->ftbl_ptr_0->version >= NEW_METHOD_VERSION) {
-    self->vtbl_ptr->ftbl_ptr_0->methods.newMethod(self);
+```cpp
+void default_IFancyObj_newMethod(struct IFancyObj self, TError **abi_err);
+
+void call_IFancyObj_newMethod(struct IFancyObj self, TError **abi_err) {
+  if (self.vtbl_ptr->ftbl_ptr_0->version >= NEW_METHOD_VERSION) {
+    self.vtbl_ptr->ftbl_ptr_0->methods.newMethod(self, abi_err);
   } else {
-    default_IFancyObj_newMethod(self);
+    default_IFancyObj_newMethod(self, abi_err);
   }
 }
 ```
 
 #### 2.3.4 对象的构造、拷贝和销毁
 
-以下代码截取自 `runtime/taihe/src/object.cpp`，展示了对象的构造、拷贝和销毁过程：
+以下代码摘自 `runtime/src/object.cpp`，展示共享存储的初始化，以及三种存储模式下的拷贝和销毁过程。静态和可提升存储分别通过 `tobj_init_static`、`tobj_init_promotable` 初始化，初始计数为 0：
 
 ```cpp
-void tobj_init(struct DataBlockHead *data_ptr, struct TypeInfo const *rtti_ptr) {
+void tobj_init_shareable(struct DataBlockHead *data_ptr, struct TypeInfo const *rtti_ptr) {
+  data_ptr->mode = TOBJ_STORAGE_SHAREABLE;
   data_ptr->rtti_ptr = rtti_ptr;
-  tref_init(&data_ptr->m_count, 1);
+  tref_init(&data_ptr->ref_count, 1);
 }
 
 struct DataBlockHead *tobj_dup(struct DataBlockHead *data_ptr) {
   if (!data_ptr) {
     return nullptr;
   }
-  tref_inc(&data_ptr->m_count);
+  if (data_ptr->mode == TOBJ_STORAGE_PROMOTABLE) {
+    return data_ptr->rtti_ptr->promote_fptr(data_ptr);
+  }
+  if (data_ptr->mode == TOBJ_STORAGE_SHAREABLE) {
+    tref_inc(&data_ptr->ref_count);
+  }
   return data_ptr;
 }
 
@@ -283,15 +300,21 @@ void tobj_drop(struct DataBlockHead *data_ptr) {
   if (!data_ptr) {
     return;
   }
-  if (tref_dec(&data_ptr->m_count)) {
-    data_ptr->rtti_ptr->free_fptr(data_ptr);
+  if (data_ptr->mode == TOBJ_STORAGE_SHAREABLE) {
+    if (tref_dec(&data_ptr->ref_count)) {
+      data_ptr->rtti_ptr->free_fptr(data_ptr);
+    }
   }
 }
 ```
 
+`tobj_dup` 获取一份独立 holder，提升时可能返回不同指针，必须使用返回值。`tobj_drop` 只消费 holder 的释放责任；借用句柄不能直接交给它。静态存储的 drop 不释放数据，其生命周期由外部保证。
+
 #### 2.3.5 对象的哈希和比较
 
 对象的哈希和比较通过 `TypeInfo` 中的 `hash_fptr` 和 `same_fptr` 函数指针实现。这些函数指针在对象的运行时类型信息中定义，允许在运行时对对象进行哈希和比较操作。
+
+以下是分发逻辑示意，`tobj_hash` / `tobj_same` 不是运行时导出的函数。实际 C++ 入口是 `std::hash<data_holder>` 和 `operator==(data_view, data_view)`；数据指针须有效且非空。
 
 ```cpp
 size_t tobj_hash(struct DataBlockHead *data_ptr) {
@@ -313,42 +336,42 @@ Taihe IDL 的 C++ 层旨在为开发者提供一种现代化、易于使用且�
 
 2. **类型安全与现代 C++ 语法**：将底层的 C 风格 ABI (struct*, void*) 包装成类型安全的 C++ 类。提供 `operator->`、隐式转换等语法糖，使得与 Taihe 对象的交互体验尽可能接近原生的 C++ 对象。
 
-3. **所有权与生命周期管理自动化**：通过类似智能指针的 RAII 机制自动管理对象的引用计数。这极大地简化了开发者的心智负担，避免了手动调用 `tobj_dup` 和 `tobj_drop` 带来的内存泄漏或重复释放问题。并提供 Holder（有引用计数的持有者）和 Borrow（无引用计数的借用者）两种语义，分别对应拥有对象所有权和仅借用对象的场景。
+3. **所有权与生命周期管理自动化**：通过类似智能指针的 RAII 机制自动管理对象的持有和释放责任。这极大地简化了开发者的心智负担，避免了手动调用 `tobj_dup` 和 `tobj_drop` 带来的内存泄漏或重复释放问题。并提供 Holder（承担释放责任的持有者）和 Borrow（不承担释放责任的借用者）两种语义，分别对应拥有对象所有权和仅借用对象的场景。
 
 4. **编译时生成与类型擦除**：利用 C++ 模板元编程的强大能力，在编译期为用户的具体实现类 (Impl Class) 自动生成所有必要的 ABI 结构，包括虚表 (VTable) 和运行时类型信息 (RTTI)。这避免了在运行时进行复杂的结构构造，并能提前进行大量的类型检查。无论用户在 C++ 中实现的具体业务逻辑类 (Impl Class) 是什么，一旦它被包装成一个 Taihe 接口对象，其具体的类型信息就会被“擦除”，统一表示为 ABI 定义的 `vtbl_ptr` + `data_ptr` 结构。所有操作都通过虚表和运行时类型信息进行动态分发。
 
 ### 3.2 总体架构
 
-整个 C++ 层可以看作一个两层结构：
+面向对象的 C++ 封装主要由两个部分协作完成：
 
-1. **泛型引擎 (`runtime/object.hpp`)**: 提供了与具体接口无关的、通用的对象创建、生命周期管理和类型转换的模板工具。
+1. **泛型引擎 (`runtime/include/taihe/object.hpp`)**: 提供了与具体接口无关的、通用的对象创建、生命周期管理和类型转换的模板工具。
 
-2. **接口包装器 (`*.proj.{0,1,2}.hpp`)**: 这些是 IDL 工具根据用户定义的 .idl 文件自动生成的文件。它们为每个 IDL 接口（如 `IBase`, `IFancyObj`）提供了具体的 C++ 包装类如 `IBase`（持有者）, `weak::IBase`（借用者）等，并包含了用于构建 VTable 和 RTTI 的关键 `constexpr` 模板元数据。
+2. **接口包装器 (`*.proj.{0,1,2}.hpp`)**: 这些是 IDL 工具根据用户定义的 `.taihe` IDL 文件自动生成的文件。它们为每个 IDL 接口（如 `IBase`, `IFancyObj`）提供了具体的 C++ 包装类如 `IBase`（持有者）, `weak::IBase`（借用者）等，并包含了用于构建 VTable 和 RTTI 的关键 `constexpr` 模板元数据。
 
 当开发者希望将一个自己的 C++ 类（我们称之为 Impl）包装成 Taihe 接口对象时，实际上是 `object.hpp` 中的泛型引擎使用了 `proj.*.hpp` 中为该接口准备好的“蓝图”和“零件”，在编译时根据这个特定的 Impl 类特化相应模板并组装出完整的 ABI 结构。
 
 #### 3.2.1 句柄类型总览
 
-`object.hpp` 中的泛型引擎定义了若干对 view/holder 句柄类型，它们在**类型擦除程度**和**可访问能力**上各有不同。每对句柄类型中，`view` 类型是借用语义（不管理引用计数），`holder` 类型是持有语义（RAII 管理引用计数），`holder` 继承自对应的 `view`。
+`object.hpp` 中的泛型引擎定义了若干对 view/holder 句柄类型，它们在**类型擦除程度**和**可访问能力**上各有不同。每对句柄类型中，`view` 类型是借用语义（不管理引用计数），`holder` 类型是持有语义（RAII 管理释放责任，共享存储使用引用计数），`holder` 继承自对应的 `view`。
 
 下表汇总了所有句柄类型，从类型擦除程度最高到最低排列：
 
 | 句柄类型 | 模板参数 | 成员 | 编译期已知信息 | 运行时可访问能力 |
 |---------|---------|------|--------------|----------------|
-| `data_{view,holder}` | 无 | `data_ptr` | 无 | 无直接方法访问能力；仅可通过 RTTI 执行哈希、比较和动态转换 |
-| `type_{view,holder}<Impl>` | `Impl` | `data_ptr` | 具体实现类类型 | 可通过 `operator->`、`operator*` 直接访问 `Impl` 的所有成员方法（静态分发）；不知道实现了哪些接口 |
+| `data_{view,holder}` | 无 | `data_ptr`、空的 `vtbl_ptr_tuple` | 无 | 无直接方法访问能力；仅可通过 RTTI 执行哈希、比较和动态转换 |
+| `impl_{view,holder}<Impl>` | `Impl` | `data_ptr`、空的 `vtbl_ptr_tuple` | 具体实现类类型 | 可通过 `operator->`、`operator*` 直接访问 `Impl` 的所有成员方法（静态分发）；不知道实现了哪些接口 |
 | `weak::IXxx` / `IXxx` | 无（由代码生成确定） | `vtbl_ptr` + `data_ptr` | 接口类型 | 可通过 `operator->` 访问该接口定义的方法（虚表分发）；不知道底层的具体实现类类型 |
-| `impl_{view,holder}<Impl, Is...>` | `Impl`, `InterfaceTypes...` | `data_ptr` | 具体实现类类型 + 接口列表 | 可通过 `operator->` 直接访问 `Impl` 的所有成员方法（静态分发）；可**隐式**转换为已声明的任何接口或其基接口 |
+| `impl_{view,holder}<Impl, Is...>` | `Impl`, `InterfaceTypes...` | `data_ptr`、`vtbl_ptr_tuple` | 具体实现类类型 + 接口列表 | 可通过 `operator->` 直接访问 `Impl` 的所有成员方法（静态分发）；可**隐式**转换为已声明的任何接口或其基接口 |
 
 各类型的详细说明如下：
 
 **`data_{view,holder}`**
 
-完全类型擦除的句柄。仅持有 `data_ptr`，不包含任何编译期类型信息，也没有 `vtbl_ptr`。它是所有 Taihe 对象的最小公共表示，是**动态转换的枢纽**——任何 Taihe 接口对象或实现类容器都可以隐式转换为 `data_{view,holder}`，而从 `data_{view,holder}` 到某个具体接口则需要通过该接口的**显式构造函数**完成动态转换。
+完全类型擦除的句柄。保存 `data_ptr`，虚表指针元组为空，不包含具体实现类或接口的编译期类型信息。它是所有 Taihe 对象的最小公共表示，是**动态转换的枢纽**——任何 Taihe 接口对象或实现类容器都可以隐式转换为 `data_{view,holder}`，而从 `data_{view,holder}` 到某个具体接口则需要通过该接口的**显式构造函数**完成动态转换。
 
-**`type_{view,holder}<Impl>`**
+**`impl_{view,holder}<Impl>`**
 
-保留了具体实现类类型 `Impl` 的句柄。仅持有 `data_ptr`，编译期知道底层对象是 `Impl` 类型，因此可以通过 `operator->` 和 `operator*` 直接访问 `Impl` 的所有方法（静态分发，无虚表查找）。但它不知道对象实现了哪些 Taihe 接口，因此**不能**隐式转换为任何接口类型。它适合于仅需要操作具体实现类的公开方法、而不关心接口层面交互的场景。
+保留了具体实现类类型 `Impl` 的句柄。保存指向 `impl_block<Impl>` 的 `data_ptr`，虚表指针元组为空，编译期知道底层实现对象的类型，因此可以通过 `operator->` 和 `operator*` 直接访问 `Impl` 的所有方法（静态分发，无虚表查找）。但它不知道对象实现了哪些 Taihe 接口，因此**不能**隐式转换为任何接口类型。它适合于仅需要操作具体实现类的公开方法、而不关心接口层面交互的场景。
 
 **`weak::IXxx` / `IXxx`**（由代码生成产生）
 
@@ -356,7 +379,9 @@ Taihe IDL 的 C++ 层旨在为开发者提供一种现代化、易于使用且�
 
 **`impl_{view,holder}<Impl, InterfaceTypes...>`**
 
-信息量最完整的句柄。仅持有 `data_ptr`，但编译期同时知道具体实现类 `Impl` 和它所实现的接口列表 `InterfaceTypes...`。因此它既可以像 `type_{view,holder}` 一样直接访问 `Impl` 的所有方法（静态分发），也可以隐式转换为声明的任何接口类型或其基接口（编译期计算虚表指针），还可以向下隐式转换为 `type_{view,holder}<Impl>` 以及 `data_{view,holder}`。它是 `taihe::make_holder` 的返回类型。
+信息量最完整的句柄。保存 `data_ptr` 和接口虚表指针元组 `vtbl_ptr_tuple`，编译期同时知道具体实现类 `Impl` 和它所实现的接口列表 `InterfaceTypes...`。因此它既可以像未指定接口列表的 `impl_{view,holder}<Impl>` 一样直接访问 `Impl` 的所有方法（静态分发），也可以隐式转换为声明的任何接口类型或其基接口（按静态类型选择已保存的虚表指针），还可以向下隐式转换为 `impl_{view,holder}<Impl>` 以及 `data_{view,holder}`。它是 `taihe::make_holder` 的返回类型。
+
+`interface_{view,holder}<Is...>` 是 `object_{view,holder}<DataBlockHead, Is...>` 的别名，保留接口元组但擦除实现类型；不指定接口时即为 `data_{view,holder}`。生成接口中的 `weak::` 只表示借用，不提供弱引用失效检测。
 
 #### 3.2.2 隐式（静态）转换关系
 
@@ -364,11 +389,11 @@ Taihe IDL 的 C++ 层旨在为开发者提供一种现代化、易于使用且�
 
 ```
 impl_{view,holder}<Impl, Is...>
-    ├──→ weak::IXxx / IXxx         (编译期计算 vtbl_ptr，任何 Is... 及其基接口)
-    ├──→ type_{view,holder}<Impl>  (丢弃接口信息)
+    ├──→ weak::IXxx / IXxx         (选择已保存的 vtbl_ptr，任何 Is... 及其基接口)
+    ├──→ impl_{view,holder}<Impl>  (丢弃接口信息)
     └──→ data_{view,holder}        (完全类型擦除)
 
-type_{view,holder}<Impl>
+impl_{view,holder}<Impl>
     └──→ data_{view,holder}        (丢弃 Impl 类型信息)
 
 weak::IXxx / IXxx
@@ -378,8 +403,8 @@ weak::IXxx / IXxx
 
 #### 3.2.3 显式（动态）转换关系
 
-- **接口间的动态转换**：从 `{data/type/impl}_{view/holder}` 到 `weak::IXxx` / `IXxx` 的转换是**显式**的，通过接口的 `explicit` 构造函数触发运行时 RTTI 查询（`qiid_fptr`）。如果对象未实现目标接口则 `vtbl_ptr` 为 `NULL`，可通过 `is_error()` 检查。
-- **恢复具体类型**：从已经擦除了具体 `Impl` 类型信息的句柄到 `type_{view,holder}<Impl>` 或 `impl_{view,holder}<Impl, ...>` 的转换在当前设计中无法实现。这是因为 `data_ptr` 中不携带编译期的 `Impl` 类型信息，无法安全地恢复。
+- **接口间的动态转换**：从 `data_view` / `data_holder` 到 `weak::IXxx` / `IXxx` 的转换是**显式**的，通过接口的 `explicit` 构造函数触发运行时 RTTI 查询（`qivp_fptr`）。接口句柄和实现类句柄可先擦除为通用句柄再查询；已知接口的静态转换仍按上一节执行。如果对象未实现目标接口则 `vtbl_ptr` 为 `NULL`，可通过 `is_error()` 检查。查询要求有效非空数据指针；`is_error()` 只检查虚表，不能证明借用生命周期有效，也不能据此调用已移动的源对象。
+- **恢复具体类型**：从已经擦除了具体 `Impl` 类型信息的句柄到 `impl_{view,holder}<Impl>` 或 `impl_{view,holder}<Impl, ...>` 的转换在当前设计中无法实现。这是因为 `data_ptr` 中不携带编译期的 `Impl` 类型信息，无法安全地恢复。
 
 ### 3.3 使用
 
@@ -393,139 +418,159 @@ weak::IXxx / IXxx
 auto obj = taihe::make_holder<MyObject, IColor, IShape>(constructor_args...);
 ```
 
-这个调用的过程如下：
+这个调用的过程如下（模板片段分别位于其所属类的上下文中）：
 
-1. `make_holder<MyObject, IColor, IShape>` 内部调用了 `impl_holder<MyObject, IColor, IShape>::make(args...)`：
+1. `make_holder<MyObject, IColor, IShape>` 将保存实现对象并附加类型信息的实现块交给 `shareable_object_factory`：
 
     ```c++
     template<typename Impl, typename... InterfaceTypes, typename... Args>
-    inline auto make_holder(Args &&...args) {
-      return impl_holder<Impl, InterfaceTypes...>::make(std::forward<Args>(args)...);
+    auto make_holder(Args &&...args) {
+      return shareable_object_factory<impl_block_with_typeinfo<Impl, InterfaceTypes...>>::make_holder(
+          std::in_place, std::forward<Args>(args)...);
     }
     ```
 
-2. `impl_holder<Impl, InterfaceTypes...>` 是一个表示持有者类型的模板类，并继承自相应的借用类型 `impl_view<Impl, InterfaceTypes...>`，该模板类可以在编译器针对具体的 `Impl` 类和接口列表构造相应的的 ABI 结构。其内涵是表示一个实现了 `InterfaceTypes...` 接口的 `Impl` 对象的智能指针。
+2. `impl_holder<Impl, InterfaceTypes...>` 是 `object_holder` 的别名，并继承对应的 `object_view`。它表示保存实现块类型和接口集合的持有句柄；自身没有静态 `make()` 成员：
+
+    ```c++
+    template<typename Impl, typename... InterfaceTypes>
+    using impl_view = object_view<impl_block<Impl>, InterfaceTypes...>;
+    template<typename Impl, typename... InterfaceTypes>
+    using impl_holder = object_holder<impl_block<Impl>, InterfaceTypes...>;
+    ```
+
+3. 对象的分配在 `shareable_object_factory<ShareableDataBlock>` 内完成。其内部 `pack_unpacker<object_view<DataBlock, InterfaceTypes...>>` 根据句柄类型构造数据块，初始化共享存储并取得各接口虚表：
 
     ```c++
     template<typename... Args>
-    static impl_holder make(Args &&...args) {
-      DataBlockHead *data_ptr = make_data_ptr<Impl>(
-            reinterpret_cast<TypeInfo const *>(&impl_view<Impl, InterfaceTypes...>::rtti),
-            std::forward<Args>(args)...);
-      return impl_holder(data_ptr);
+    static auto make_holder(Args &&...args) {
+      ShareableDataBlock *ptr = new ShareableDataBlock(std::forward<Args>(args)...);
+      tobj_init_shareable(ptr, &shareable_rtti);
+      return object_holder<DataBlock, InterfaceTypes...>(ptr, ptr->template get_vtbl_ptr<InterfaceTypes>()...);
     }
     ```
 
-3. 先看这里的 `make_data_ptr<Impl>(...)`，它是一个非成员函数，传入了 `Impl` 类的运行时类型信息 `rtti_ptr`，以及 `Impl` 的构造函数参数。`make_data_ptr` 函数会在堆上 `new` 一个 `data_block<Impl>` 对象，将其指针转换为 `DataBlockHead*` 返回：
-
-    ```c++
-    template<typename Impl, typename... Args>
-    inline DataBlockHead *make_data_ptr(TypeInfo const *rtti_ptr, Args &&...args) {
-      return new data_block<Impl>(rtti_ptr, std::forward<Args>(args)...);
-    }
-    ```
-
-4. 其中的 `data_block<Impl>` 结构体继承自 `DataBlockHead`，并包含了 `Impl` 类的实际内存：
+4. `impl_block<Impl>` 继承自 `DataBlockHead`，并包含 `Impl` 类的实际内存，通过 `get_impl_ptr()` 访问：
 
     ```c++
     template<typename Impl>
-    struct data_block : DataBlockHead {
-      Impl impl;
+    struct impl_block : DataBlockHead {
+      using impl_type = Impl;
 
       template<typename... Args>
-      data_block(TypeInfo const *rtti_ptr, Args &&...args) : impl(std::forward<Args>(args)...) {
-        tobj_init(this, rtti_ptr);
-      }
+      explicit impl_block(std::in_place_t, Args &&...args) : impl(std::forward<Args>(args)...) {}
+
+      impl_type *get_impl_ptr() { return &impl; }
+
+    private:
+      Impl impl;
     };
     ```
 
-5. 注意到步骤 2 中使用了 `impl_view<Impl, InterfaceTypes...>::rtti`，这是一个 `constexpr` 静态成员变量，定义在 `impl_view` 模板类内部。它在编译期根据 `Impl` 类和接口列表 `InterfaceTypes...` 生成了完整的运行时类型信息：
+5. `impl_block_with_typeinfo<Impl, InterfaceTypes...>` 是 `with_typeinfo<impl_block<Impl>, InterfaceTypes...>` 的别名。`with_typeinfo` 提供哈希、比较、接口查询和虚表获取；完整 RTTI 则由对象工厂的 `pack_unpacker` 绑定：
 
     ```c++
-    static constexpr TypeInfo rtti = {
-        .free_fptr = &free_data_ptr<Impl>,
-        .hash_fptr = &hash_data_ptr<Impl>,
-        .same_fptr = &same_data_ptr<Impl>,
-        .qiid_fptr = &qiid,
+    static constexpr TypeInfo shareable_rtti = {
+      .hash_fptr = [](DataBlockHead *data_ptr) -> size_t {
+        return static_cast<ShareableDataBlock *>(data_ptr)->hash_impl();
+      },
+      .same_fptr = [](DataBlockHead *data_ptr, DataBlockHead *other_data_ptr) -> bool {
+        return static_cast<ShareableDataBlock *>(data_ptr)->same_impl(data_view(other_data_ptr));
+      },
+      .qivp_fptr = [](DataBlockHead *data_ptr, InterfaceId id) -> void const * {
+        return static_cast<ShareableDataBlock *>(data_ptr)->qivp_impl(id);
+      },
+      .free_fptr = [](DataBlockHead *data_ptr) -> void {
+        delete static_cast<ShareableDataBlock *>(data_ptr);
+      },
     };
     ```
 
-6. `free_data_ptr<Impl>`, `hash_data_ptr<Impl>` 和 `same_data_ptr<Impl>` 是几个非成员模板函数，用于实现对象的销毁、哈希和比较，这里以 `free_data_ptr<Impl>` 为例，它基本可以看作 `make_data_ptr<Impl>` 的逆操作：
+6. 上面的 `free_fptr` 将指针转回完整的 `ShareableDataBlock` 后删除对象，是步骤 3 中分配操作的逆操作。其在 RTTI 中的回调定义如下：
 
     ```c++
-    template<typename Impl>
-    inline void free_data_ptr(struct DataBlockHead *data_ptr) {
-      delete static_cast<data_block<Impl> *>(data_ptr);
+    .free_fptr = [](DataBlockHead *data_ptr) -> void {
+      delete static_cast<ShareableDataBlock *>(data_ptr);
+    },
+    ```
+
+    动态转换表的查找逻辑被封装在 `with_typeinfo<ImplBlock, RichInterfaceTypes...>::qivp_impl` 中，通过折叠表达式依次调用各接口的查询模板：
+
+    ```c++
+    void const *qivp_impl(InterfaceId id) const {
+      void const *dest_vtbl_ptr = nullptr;
+      bool success = ([&dest_vtbl_ptr, id] {
+        void const *cand_vtbl_ptr = RichInterfaceTypes::template qivp_impl<ImplBlock>(id);
+        if (cand_vtbl_ptr) {
+          dest_vtbl_ptr = cand_vtbl_ptr;
+          return true;
+        }
+        return false;
+      }() || ...);
+      return success ? dest_vtbl_ptr : nullptr;
     }
     ```
 
-    动态转换表的查找逻辑被封装在 `qiid` 静态函数中，该函数通过折叠表达式依次调用所有接口的 `qiid_impl` 函数，匹配传入的接口 ID 并返回对应的虚表指针。
+7. `qivp_impl<ImplBlock>` 是生成接口借用类（如 `weak::IColor`）中的静态模板成员函数，定义在 `*.proj.1.hpp` 中。它接受接口 ID，通过 if 链比较当前接口及其父接口的 ID，匹配时返回虚表指针，否则返回 `nullptr`。例如：
 
     ```c++
-    static inline void const *qiid(InterfaceId id)
-    {
-        void const *dest_vtbl_ptr;
-        bool success = ([&] {
-            using InterfaceType = InterfaceTypes;
-            void const *cand_vtbl_ptr = InterfaceType::template qiid_impl<Impl>(id);
-            if (cand_vtbl_ptr) {
-                dest_vtbl_ptr = cand_vtbl_ptr;
-                return true;
-            }
-            return false;
-        }() || ...);
-        return success ? dest_vtbl_ptr : nullptr;
-    }
-    ```
-
-
-7. 其中的 `qiid_impl<Impl>` 是每个接口类（如 `IColor`, `IShape`）中定义的一个编译期静态模板成员函数，定义在 `*.proj.1.hpp` 中。它接受一个接口 ID 作为参数，通过 if 链逐一比较该接口及其所有父接口的 ID，匹配时返回对应的虚表指针，否则返回 `nullptr`。例如 `IColor` 的 `qiid_impl` 定义如下：
-
-    ```c++
-    static constexpr void const *qiid_impl(InterfaceId id) {
-      if (id == &object_IColor_i) {
-        return &vtbl_impl<Impl>.ftbl_ptr_0;
+    template<typename ImplBlock>
+    static constexpr void const *qivp_impl(InterfaceId id) {
+      if (id == IColor_iid) {
+        return &vtbl_impl<ImplBlock>.ftbl_ptr_0;
       }
-      if (id == &object_IBase_i) {
-        return &vtbl_impl<Impl>.ftbl_ptr_1;
+      if (id == IBase_iid) {
+        return &vtbl_impl<ImplBlock>.ftbl_ptr_1;
       }
       return nullptr;
     }
     ```
 
-8. 上面用到的 `vtbl_impl<Impl>` 同样是定义在接口类中的一个编译期静态模板成员变量。它是 `Impl` 类对于该接口的完整虚表结构体：
+8. `vtbl_impl<ImplBlock>` 同样是定义在接口类中的静态模板成员变量。它是具体实现块对于该接口的完整虚表结构体。以下 C++ 投影片段以 `object` 包名为例，ABI 名称由生成器确定：
 
     ```c++
-    template<typename Impl>
+    template<typename ImplBlock>
     static constexpr object_IColor_vtable vtbl_impl = {
-      .ftbl_ptr_0 = &object::weak::IColor::template ftbl_impl<Impl>,
-      .ftbl_ptr_1 = &object::weak::IBase::template ftbl_impl<Impl>,
+      .ftbl_ptr_0 = &object::weak::IColor::template ftbl_impl<ImplBlock>,
+      .ftbl_ptr_1 = &object::weak::IBase::template ftbl_impl<ImplBlock>,
     };
     ```
 
-9. `ftbl_impl<Impl>` 也是接口类的一个编译期静态模板成员变量，它是 `Impl` 类对于该接口的函数表结构体实现。其中的每个函数指针都通过 `invoke.hpp` 中提供的 `taihe::method_calling_convention` 模板生成。该模板接受 `Impl` 类型、`Impl` 的成员方法指针、返回值类型、接口类型和参数类型列表作为模板参数，自动生成一个与 ABI 函数签名匹配的静态方法 `abi_func`，该方法内部将传入的 `self` 对象中的 `data_ptr` 转换回具体的 `Impl*`，将 ABI 类型参数转换为 C++ 类型，调用 `Impl` 上对应的方法，并将返回值从 C++ 类型转换回 ABI 类型：
+9. `ftbl_impl<ImplBlock>` 是该实现块对于接口的函数表，声明在 `*.proj.1.hpp`、定义在 `*.proj.2.hpp`。生成器通过 `method_as_abi_func_required_v` 或可选方法的 `method_as_abi_func_optional_v` 选择入口，后者可生成空函数指针以使用默认实现。这些入口使用 `method_calling_convention` 将 ABI 参数转换为 C++ 类型、调用实现方法，并将返回值转换回 ABI 输出参数；可失败方法还需处理 `expected` 错误通道。普通必需方法的入口如下：
 
     ```c++
-    template<typename Impl>
+    template<typename ImplBlock>
     constexpr object_IColor_ftable object::weak::IColor::ftbl_impl = {
       .version = 0,
       .methods = {
-        .getColor = &::taihe::method_calling_convention<Impl, &Impl::getColor, ::taihe::string, ::object::weak::IColor>::abi_func,
-        .setColor = &::taihe::method_calling_convention<Impl, &Impl::setColor, void, ::object::weak::IColor, ::taihe::string_view>::abi_func,
+        .getColor = ::taihe::method_as_abi_func_required_v<ImplBlock, &ImplBlock::impl_type::getColor, ::taihe::expected<::taihe::string, ::taihe::error>, ::object::weak::IColor>,
+        .setColor = ::taihe::method_as_abi_func_required_v<ImplBlock, &ImplBlock::impl_type::setColor, ::taihe::expected<void, ::taihe::error>, ::object::weak::IColor, ::taihe::string_view>,
       },
     };
     ```
 
-10. 上面的 `method_calling_convention` 模板内部使用了 `cast_data_ptr<Impl>` 函数（定义在 `object.hpp` 中）将 `DataBlockHead*` 转换为具体的 `Impl*`，从而可以调用 `Impl` 类中的方法：
+10. `method_calling_convention` 通过 `impl_method_invoker` 构造保留实现块类型的视图。成员函数经视图的 `operator*` 和实现块的 `get_impl_ptr()` 访问业务对象；普通函数或可调用对象采用 `method(self, params...)` 调用形式，其中 `self` 为对象视图：
 
     ```c++
-    template<typename Impl>
-    inline Impl *cast_data_ptr(struct DataBlockHead *data_ptr) {
-      return &static_cast<data_block<Impl> *>(data_ptr)->impl;
-    }
+    template<typename ImplBlock, auto method, typename InterfaceView>
+    struct impl_method_invoker {
+      object_view<ImplBlock, InterfaceView> self;
+
+      explicit impl_method_invoker(InterfaceView obj)
+          : self(static_cast<ImplBlock *>(obj.m_handle.data_ptr), obj.m_handle.vtbl_ptr) {}
+
+      template<typename... Params>
+      decltype(auto) operator()(Params &&...params) const {
+        if constexpr (std::is_member_function_pointer_v<decltype(method)>) {
+          return (*self.*method)(std::forward<Params>(params)...);
+        } else {
+          return method(self, std::forward<Params>(params)...);
+        }
+      }
+    };
     ```
 
-需要注意的是，通过上述流程创建出来的对象类型是 `taihe::impl_holder<MyObject, IColor, IShape>`，这其实更像是是一个未被类型擦除的，`Impl` 的智能指针，而不是一个具体的 Taihe 接口对象（`IColor` 或 `IShape`）。该对象还保有 `MyObject` 的编译期类型，所有方法调用都是静态分发的（所以 `taihe::impl_holder<MyObject, IColor, IShape>` 中其实并没有 `vtbl_ptr` 成员），因此可以调用 `MyObject` 的所有方法，包括那些没在 Taihe 接口中声明的方法。
+需要注意的是，通过上述流程创建出来的对象类型是 `taihe::impl_holder<MyObject, IColor, IShape>`，这其实更像是是一个未被类型擦除的，`Impl` 的智能指针，而不是一个具体的 Taihe 接口对象（`IColor` 或 `IShape`）。该对象还保有 `MyObject` 的编译期类型，所有方法调用都是静态分发的（句柄保存的是 `vtbl_ptr_tuple`，而非单个 `vtbl_ptr` 成员），因此可以调用 `MyObject` 的所有方法，包括那些没在 Taihe 接口中声明的方法。
 
 但是，一个 `taihe::impl_holder<MyObject, IColor, IShape>` 对象可以隐式转换为 `IColor`, `IShape` 或者 `IBase`（该对象所实现的所有 Taihe 接口及基接口），从而获得一个真正的 Taihe 接口对象：
 
@@ -538,48 +583,37 @@ IBase base_obj = std::move(obj); // 隐式转换为 IBase 接口对象（移动�
 
 当尝试将一个 `taihe::impl_holder<...>` 对象隐式转换为某个 Taihe 接口对象（以移动转换为持有者类型为例）时，过程如下：
 
-1. 调用 `impl_holder` 类中的一个模板转换运算符，该运算符接受一个接口持有者类型 `InterfaceHolder` 作为模板参数，并要求该类型满足 `is_holder` 静态成员变量为 `true` 的条件（以确保它是一个持有者类型，而不是借用类型），然后通过 `get_vtbl_ptr<InterfaceHolder>()` 获取针对该接口的虚表指针，并将 `data_ptr` 成员转移给新的接口对象：
+1. 调用 `object_holder` 的模板转换运算符，通过 `is_interface_holder_type` 及静态虚表转换条件检查目标类型，再将 `data_ptr` 转移给新的接口对象。此过程不读取 `is_holder` 静态成员：
 
     ```c++
     template<typename InterfaceHolder,
-            std::enable_if_t<InterfaceHolder::is_holder, int> = 0>
+             std::enable_if_t<std::conjunction_v<is_interface_holder_type<InterfaceHolder>,
+                                                 is_interface_static_castable_to<InterfaceHolder>>, int> = 0>
     operator InterfaceHolder() && {
-      return InterfaceHolder({
-          this->template get_vtbl_ptr<InterfaceHolder>(),
-          std::exchange(this->data_ptr, nullptr),
-      });
+      typename InterfaceHolder::abi_type handle = {
+        this->interface_static_cast_to<InterfaceHolder>(),
+        std::exchange(this->data_ptr, nullptr),
+      };
+      return InterfaceHolder(handle);
     }
     ```
 
-2. `get_vtbl_ptr<InterfaceHolder>()` 是 `impl_view` 类中的一个模板成员函数，它接受一个接口类型 `InterfaceDest` 作为模板参数，表示要转换到的目标接口类型。该函数通过折叠表达式遍历 `impl_view` 的所有接口类型 `InterfaceTypes...`，检查它们的 `view_type` 是否可以转换为 `InterfaceDest::view_type`，一旦找到一个匹配的接口类型，就使用该接口类型的 `vtbl_impl<Impl>` 来获取对应的虚表指针：
+2. `interface_static_cast_to<InterfaceDest>()` 从句柄保存的 `vtbl_ptr_tuple` 中选择可转换的虚表，再按 `vtable_helper` 的规则转换到目标接口。这里使用的虚表指针在步骤 3 的构造过程中取得；`get_vtbl_ptr` 属于 `with_typeinfo`，不属于 `impl_view`：
 
     ```c++
-    template<typename InterfaceDest,
-        std::enable_if_t<
-            (std::is_convertible_v<typename InterfaceTypes::view_type, typename InterfaceDest::view_type> || ...),
-            int> = 0>
-    static inline typename InterfaceDest::vtable_type const *get_vtbl_ptr() {
-      typename InterfaceDest::vtable_type const *vtbl_ptr = nullptr;
-      (
-          [&] {
-            using InterfaceType = InterfaceTypes;
-            if constexpr (std::is_convertible_v<typename InterfaceType::view_type, typename InterfaceDest::view_type>) {
-              vtbl_ptr = typename InterfaceDest::view_type(
-                            typename InterfaceType::view_type({
-                                &InterfaceType::template vtbl_impl<Impl>,
-                                nullptr,
-                            })
-                        ).m_handle.vtbl_ptr;
-            }
-          }(),
-          ...);
-      return vtbl_ptr;
+    template<typename InterfaceDest>
+    typename InterfaceDest::vtable_type const *interface_static_cast_to() const {
+      return std::apply(vtable_static_cast_to_from_any<typename InterfaceDest::vtable_type,
+                                                       typename InterfaceTypes::vtable_type...>,
+                        this->vtbl_ptr_tuple);
     }
     ```
+
+借用转换保持原数据指针；复制为 holder 时必须使用 `tobj_dup` 返回的指针，移动 holder 则转移责任并清空源数据指针。不能将这三种情况统一理解为“原指针引用计数加一”。
 
 #### 3.3.2 静态转换和动态转换
 
-每个 Taihe 接口类（如 `IColor`, `IShape`, `IfancyObj`, `weak::IFancyObj` 等等）都定义了静态转换和动态转换的成员函数，这些函数在 `*.proj.1.hpp` 中生成。
+每个 Taihe 接口类（如 `IColor`, `IShape`, `IFancyObj`, `weak::IFancyObj` 等等）都定义了静态转换和动态转换的成员函数，这些函数在 `*.proj.1.hpp` 中生成。
 
 静态转换是隐式的（以 `IFancyObj` 通过移动方式转换为 `IBase` 为例）：
 
@@ -609,7 +643,7 @@ operator taihe::data_holder() const & {
 ```c++
 explicit IFancyObj(::taihe::data_view other)
     : IFancyObj({
-          dynamic_cast_to_IFancyObj(other.data_ptr->rtti_ptr),
+          dynamic_cast_to_IFancyObj(other.data_ptr),
           other.data_ptr,
       }) {}
 ```
@@ -622,10 +656,14 @@ explicit IFancyObj(::taihe::data_view other)
 
 ```c++
 IShape shape_obj = ...;
-taihe::string color = shape_obj->getShape();
+taihe::expected<taihe::string, taihe::error> result = shape_obj->getShape();
+if (result.has_value()) {
+  taihe::string shape = std::move(result.value());
+  // 使用 shape；失败时从 result.error() 获取错误。
+}
 ```
 
-1. `operator->` 定义在 `weak::IShape` 类中，并被 `IShape` 类继承。调用时，它会将 `m_handle` 成员（一个 `object_IShape_t` 结构体，包含 `vtbl_ptr` 和 `data_ptr`）的指针强制转换为 `weak::IShape::view_type const *`：
+1. `operator->` 定义在 `weak::IShape` 类中，并被 `IShape` 类继承。调用时，它会将 `m_handle` 成员（一个 `object_IShape_t` 结构体，包含 `vtbl_ptr` 和 `data_ptr`）的指针强制转换为 `weak::IShape::virtual_type const *`：
 
     ```c++
     virtual_type const *operator->() const & {
@@ -637,12 +675,14 @@ taihe::string color = shape_obj->getShape();
 
     ```c++
     struct ::object::weak::IShape::virtual_type {
-      ::taihe::string getShape() const & {
-        return ::taihe::call_abi_func<::taihe::string, ::object::weak::IShape>(&object_IShape_getShape_m, *reinterpret_cast<::object::weak::IShape const *>(this));
+      ::taihe::expected<::taihe::string, ::taihe::error> getShape() const & {
+        return ::taihe::call_abi_func<::taihe::expected<::taihe::string, ::taihe::error>, ::object::weak::IShape>(&object_IShape_getShape_m, *reinterpret_cast<::object::weak::IShape const *>(this));
       }
 
-      void setShape(::taihe::string_view s) const & {
-        return ::taihe::call_abi_func<void, ::object::weak::IShape, ::taihe::string_view>(&object_IShape_setShape_m, *reinterpret_cast<::object::weak::IShape const *>(this), ::std::forward<::taihe::string_view>(s));
+      ::taihe::expected<void, ::taihe::error> setShape(::taihe::string_view s) const & {
+        return ::taihe::call_abi_func<::taihe::expected<void, ::taihe::error>, ::object::weak::IShape, ::taihe::string_view>(&object_IShape_setShape_m, *reinterpret_cast<::object::weak::IShape const *>(this), ::std::forward<::taihe::string_view>(s));
       }
     };
     ```
+
+`virtual_type` 只声明当前接口的方法；访问祖先接口方法时，应先转为对应祖先接口。可失败调用先将错误指针置空，被调用侧仅在失败时分配错误 ABI 存储，调用侧移出错误值并释放该存储，成功时才读取 `abi_ret`。这条通道适配 `expected`，不负责捕获任意抛出的 C++ 异常。
